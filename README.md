@@ -8,6 +8,10 @@
 2. Запустите установщик. Для индексации томов NTFS выберите **Install Everything service**. После установки запустите Everything и дождитесь загрузки индекса.
 3. Оставьте Everything работать в фоне. Если QuickFileSearch уже открыт, нажмите в нём `F5`, чтобы повторить подключение.
 
+## Запуск готовой версии
+
+Скачайте [ZIP для Windows x64](https://github.com/DominicDESTROYER/QuickFileSearch/releases/latest), распакуйте архив целиком и откройте `QuickFileSearch.exe`. .NET уже включён в сборку. Оставьте файлы из архива рядом с EXE.
+
 ## Сборка и запуск QuickFileSearch
 
 Установите [.NET SDK 10 x64](https://dotnet.microsoft.com/download/dotnet/10.0). Выполните в PowerShell:
