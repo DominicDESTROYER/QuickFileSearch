@@ -1,8 +1,6 @@
-using System.Globalization;
-
 namespace QuickFileSearch;
 
-internal sealed record SearchQuery(string Expression, DateTime? ModifiedDate)
+internal sealed record SearchQuery(List<(string Literal, string Alternate)> Terms, HashSet<string> Extensions, DateTime? ModifiedDate)
 {
     private const string EnglishKeys = "`qwertyuiop[]asdfghjkl;'zxcvbnm,.";
     private const string RussianKeys = "ёйцукенгшщзхъфывапролджэячсмитьбю";
@@ -13,7 +11,7 @@ internal sealed record SearchQuery(string Expression, DateTime? ModifiedDate)
         "вчерашней", "вчерашних", "вчерашнюю", "вчерашним", "вчерашними"
     };
 
-    private static readonly HashSet<string> Extensions = new(StringComparer.Ordinal)
+    private static readonly HashSet<string> KnownExtensions = new(StringComparer.Ordinal)
     {
         "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md",
         "png", "jpg", "jpeg", "webp", "zip", "7z", "rar", "mp3", "mp4"
@@ -21,8 +19,8 @@ internal sealed record SearchQuery(string Expression, DateTime? ModifiedDate)
 
     internal static SearchQuery? Parse(string input, DateTime today)
     {
-        var words = input.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var terms = new List<string> { "file:" };
+        var words = input.Replace("\"", "").ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var terms = new List<(string, string)>();
         var yesterday = words.Any(word => YesterdayWords.Contains(word) || YesterdayWords.Contains(SwapLayout(word)));
         var extensions = new HashSet<string>(StringComparer.Ordinal);
         foreach (var word in words)
@@ -33,18 +31,12 @@ internal sealed record SearchQuery(string Expression, DateTime? ModifiedDate)
 
             if (yesterday && (TryExtension(word, out var extension) || TryExtension(swapped, out extension)))
                 extensions.Add(extension);
-            else if (LiteralAlternatives(word, swapped) is { } term)
-                terms.Add(term);
+            else
+                terms.Add((NormalizeName(word), NormalizeName(swapped)));
         }
 
-        if (extensions.Count > 0)
-            terms.Add("ext:" + string.Join(';', extensions));
-
         DateTime? modifiedDate = yesterday ? today.Date.AddDays(-1) : null;
-        if (modifiedDate is { } date)
-            terms.Add("dm:" + date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
-
-        return terms.Count == 1 ? null : new SearchQuery(string.Join(' ', terms), modifiedDate);
+        return terms.Count == 0 && !yesterday ? null : new SearchQuery(terms, extensions, modifiedDate);
     }
 
     private static bool TryExtension(string word, out string extension)
@@ -52,31 +44,24 @@ internal sealed record SearchQuery(string Expression, DateTime? ModifiedDate)
         extension = word.TrimStart('.');
         if (extension == "пдф")
             extension = "pdf";
-        return Extensions.Contains(extension);
+        return KnownExtensions.Contains(extension);
     }
 
-    private static string? LiteralAlternatives(string word, string swapped)
-    {
-        // Double quotes cannot appear in Windows filenames and would end an Everything literal.
-        var variants = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var text in new[] { word.Replace("\"", ""), swapped.Replace("\"", "") })
-        {
-            if (text.Length == 0)
-                continue;
+    internal static string NormalizeName(string value) => value.ToLowerInvariant().Replace('ё', 'е');
 
-            variants.Add(text);
-            variants.Add(text.Replace('ё', 'е'));
-            if (text.Contains("отчет", StringComparison.Ordinal))
-                variants.Add(text.Replace("отчет", "отчёт", StringComparison.Ordinal));
+    internal bool Matches(SearchResult file)
+    {
+        if (Extensions.Count > 0 && !Extensions.Contains(file.Extension))
+            return false;
+
+        foreach (var (literal, alternate) in Terms)
+        {
+            if (!file.SearchName.Contains(literal, StringComparison.Ordinal) &&
+                (literal == alternate || !file.SearchName.Contains(alternate, StringComparison.Ordinal)))
+                return false;
         }
 
-        var literals = variants.Select(value => $"\"{value}\"");
-        return variants.Count switch
-        {
-            0 => null,
-            1 => literals.Single(),
-            _ => "<" + string.Join('|', literals) + ">"
-        };
+        return true;
     }
 
     private static string SwapLayout(string word)

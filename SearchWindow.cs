@@ -22,18 +22,25 @@ internal sealed class SearchWindow : Form
     private readonly Label status = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label shortcuts = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly System.Windows.Forms.Timer debounce = new() { Interval = 120 };
+    private readonly System.Windows.Forms.Timer indexRefresh = new() { Interval = 800 };
     private readonly ContextMenuStrip trayMenu = new();
     private readonly NotifyIcon tray;
-    private bool registered;
+    private readonly LocalFileIndex index;
+    private Hotkey configuredHotkey = SearchSettings.LoadHotkey();
+    private Hotkey? activeHotkey;
+    private int hotkeyId = WindowsShell.HotkeyId;
+    private IndexStatus observedIndex;
+    private bool settingsOpen;
     private bool exiting;
     private bool searching;
     private bool pendingSearch;
     private int revision;
 
-    internal SearchWindow()
+    internal SearchWindow(Icon icon, LocalFileIndex index)
     {
+        this.index = index;
         Text = "Быстрый поиск файлов";
-        Icon = SystemIcons.Application;
+        Icon = icon;
         Font = new Font("Segoe UI", 10);
         searchBox.Font = new Font("Segoe UI", 15);
         shortcuts.Font = new Font("Segoe UI", 9);
@@ -51,9 +58,16 @@ internal sealed class SearchWindow : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
-        searchBox.Margin = new Padding(0, 0, 0, 10);
+        var toolbar = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, 10) };
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        searchBox.Margin = Padding.Empty;
+        var settings = new Button { Text = "Настройки", AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(8, 0, 0, 0) };
+        settings.Click += (_, _) => OpenSettings();
+        toolbar.Controls.Add(searchBox, 0, 0);
+        toolbar.Controls.Add(settings, 1, 0);
         results.Margin = Padding.Empty;
-        layout.Controls.Add(searchBox, 0, 0);
+        layout.Controls.Add(toolbar, 0, 0);
         layout.Controls.Add(results, 0, 1);
         layout.Controls.Add(status, 0, 2);
         layout.Controls.Add(shortcuts, 0, 3);
@@ -72,11 +86,23 @@ internal sealed class SearchWindow : Form
             await RunSearches();
         };
 
-        trayMenu.Items.Add("Открыть поиск", null, (_, _) => ShowSearch());
-        trayMenu.Items.Add("Зарегистрировать Alt+Space заново", null, (_, _) =>
+        indexRefresh.Tick += (_, _) =>
         {
-            RegisterShortcut();
-            ShowSearch();
+            if (!Visible || settingsOpen || searching || debounce.Enabled)
+                return;
+            var current = index.Status;
+            if (current == observedIndex)
+                return;
+            QueueSearch(clear: false);
+        };
+        indexRefresh.Start();
+
+        trayMenu.Items.Add("Открыть поиск", null, (_, _) => ShowSearch());
+        trayMenu.Items.Add("Настройки", null, (_, _) => OpenSettings());
+        trayMenu.Items.Add("Обновить индекс", null, (_, _) =>
+        {
+            index.RequestRebuild();
+            status.Text = "Запрошено обновление индекса…";
         });
         trayMenu.Items.Add("Выход", null, (_, _) =>
         {
@@ -91,28 +117,30 @@ internal sealed class SearchWindow : Form
     {
         base.OnShown(e);
         ResizeColumns();
-        ShowSearch();
+        searchBox.Focus();
+        QueueSearch();
     }
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        RegisterShortcut();
+        RegisterInitialShortcut();
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
-        if (registered)
-            WindowsShell.UnregisterHotKey(Handle, WindowsShell.HotkeyId);
-        registered = false;
+        if (activeHotkey is not null)
+            WindowsShell.UnregisterHotKey(Handle, hotkeyId);
+        activeHotkey = null;
         base.OnHandleDestroyed(e);
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == WindowsShell.HotkeyMessage && message.WParam == WindowsShell.HotkeyId)
+        if (message.Msg == WindowsShell.HotkeyMessage && message.WParam == hotkeyId && activeHotkey is not null)
         {
-            ShowSearch();
+            if (!settingsOpen)
+                ShowSearch();
             return;
         }
 
@@ -134,6 +162,7 @@ internal sealed class SearchWindow : Form
         if (disposing)
         {
             debounce.Dispose();
+            indexRefresh.Dispose();
             tray.Dispose();
             trayMenu.Dispose();
             searchBox.Font.Dispose();
@@ -159,6 +188,7 @@ internal sealed class SearchWindow : Form
                 Hide();
                 return true;
             case Keys.F5:
+                index.RequestRebuild();
                 QueueSearch();
                 return true;
             default:
@@ -166,26 +196,80 @@ internal sealed class SearchWindow : Form
         }
     }
 
-    private void RegisterShortcut()
+    private void RegisterInitialShortcut()
     {
-        if (registered)
-            WindowsShell.UnregisterHotKey(Handle, WindowsShell.HotkeyId);
-
-        registered = TryRegister(WindowsShell.Alt);
-        if (registered)
-        {
-            shortcuts.Text = "Alt+Space  ·  ↑↓ выбор  ·  Enter открыть  ·  Ctrl+Enter в Проводнике  ·  Esc скрыть";
-            return;
-        }
-
-        registered = TryRegister(WindowsShell.Alt | WindowsShell.Control);
-        shortcuts.Text = registered
-            ? "Alt+Space занят. Открытие по Ctrl+Alt+Space  ·  Enter открыть  ·  Ctrl+Enter в Проводнике"
-            : "Alt+Space и Ctrl+Alt+Space недоступны. Открывайте поиск через значок в трее.";
+        var fallback = new Hotkey(WindowsShell.Alt | WindowsShell.Control, Keys.Space);
+        if (TryRegister(configuredHotkey, hotkeyId))
+            activeHotkey = configuredHotkey;
+        else if (configuredHotkey == Hotkey.Default && TryRegister(fallback, hotkeyId))
+            activeHotkey = fallback;
+        UpdateShortcutHint();
     }
 
-    private bool TryRegister(uint modifiers) => WindowsShell.RegisterHotKey(
-        Handle, WindowsShell.HotkeyId, modifiers | WindowsShell.NoRepeat, (uint)Keys.Space);
+    private bool TryRegister(Hotkey shortcut, int id) => WindowsShell.RegisterHotKey(
+        Handle, id, shortcut.Modifiers | WindowsShell.NoRepeat, (uint)shortcut.Key);
+
+    private void UpdateShortcutHint()
+    {
+        shortcuts.Text = activeHotkey switch
+        {
+            null => $"{configuredHotkey} недоступно. Выберите другое сочетание в настройках.",
+            { } hotkey when hotkey != configuredHotkey => $"{configuredHotkey} занято. Открытие по {hotkey}",
+            { } hotkey => $"{hotkey}  ·  ↑↓ выбор  ·  Enter открыть  ·  Ctrl+Enter в Проводнике  ·  Esc скрыть"
+        };
+    }
+
+    private void OpenSettings()
+    {
+        if (settingsOpen)
+            return;
+        settingsOpen = true;
+        try
+        {
+            using var dialog = new SettingsWindow(Icon ?? SystemIcons.Application, configuredHotkey, SearchSettings.IsStartupEnabled(), SaveSettings);
+            if (Visible)
+                dialog.ShowDialog(this);
+            else
+                dialog.ShowDialog();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            MessageBox.Show("Не удалось прочитать настройки запуска Windows.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            settingsOpen = false;
+        }
+    }
+
+    private void SaveSettings(Hotkey selected, bool startup)
+    {
+        var newId = hotkeyId == WindowsShell.HotkeyId ? hotkeyId + 1 : WindowsShell.HotkeyId;
+        var newRegistration = selected != activeHotkey && TryRegister(selected, newId);
+        if (!newRegistration && selected != activeHotkey && (selected != configuredHotkey || activeHotkey is null))
+            throw new InvalidOperationException($"Windows не смогла назначить {selected}. Выберите другое сочетание.");
+
+        try
+        {
+            SearchSettings.Save(selected, startup);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+        {
+            if (newRegistration)
+                WindowsShell.UnregisterHotKey(Handle, newId);
+            throw new InvalidOperationException(ex is InvalidOperationException ? ex.Message : "Не удалось сохранить настройки.", ex);
+        }
+
+        if (newRegistration)
+        {
+            if (activeHotkey is not null)
+                WindowsShell.UnregisterHotKey(Handle, hotkeyId);
+            activeHotkey = selected;
+            hotkeyId = newId;
+        }
+        configuredHotkey = selected;
+        UpdateShortcutHint();
+    }
 
     private void ShowSearch()
     {
@@ -196,13 +280,15 @@ internal sealed class SearchWindow : Form
         QueueSearch();
     }
 
-    private void QueueSearch()
+    private void QueueSearch(bool clear = true)
     {
         revision++;
         pendingSearch = false;
-        results.Items.Clear();
-        status.ForeColor = SystemColors.GrayText;
-        status.Text = string.IsNullOrWhiteSpace(searchBox.Text) ? "Подключение к Everything…" : "Поиск…";
+        if (clear)
+        {
+            results.Items.Clear();
+            status.Text = index.Status.Ready ? "Поиск…" : "Первичная индексация дисков…";
+        }
         debounce.Stop();
         debounce.Start();
     }
@@ -219,20 +305,13 @@ internal sealed class SearchWindow : Form
             {
                 pendingSearch = false;
                 var current = revision;
+                var indexStatus = index.Status;
                 var query = SearchQuery.Parse(searchBox.Text, DateTime.Today);
-                try
+                var matches = await Task.Run(() => index.Search(query));
+                if (!IsDisposed && current == revision)
                 {
-                    var matches = await Task.Run(() => EverythingIndex.Search(query));
-                    if (!IsDisposed && current == revision)
-                        ShowResults(query, matches);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    if (!IsDisposed && current == revision)
-                    {
-                        status.ForeColor = SystemColors.WindowText;
-                        status.Text = ex.Message;
-                    }
+                    observedIndex = indexStatus;
+                    ShowResults(query, matches, indexStatus);
                 }
             }
         }
@@ -242,30 +321,50 @@ internal sealed class SearchWindow : Form
         }
     }
 
-    private void ShowResults(SearchQuery? query, List<SearchResult> matches)
+    private void ShowResults(SearchQuery? query, List<SearchResult> matches, IndexStatus indexStatus)
     {
+        if (!results.Items.Cast<ListViewItem>().Select(item => (SearchResult)item.Tag!).SequenceEqual(matches))
+            ReplaceRows(matches);
+
+        if (!indexStatus.Ready)
+        {
+            status.Text = "Первичная индексация дисков. Результаты появятся после её окончания.";
+            return;
+        }
+
+        var summary = query is null ? $"Файлов в индексе: {indexStatus.Count:N0}" : matches.Count switch
+        {
+            0 => "Файлы не найдены.",
+            LocalFileIndex.Limit => $"Показаны первые {LocalFileIndex.Limit} совпадений.",
+            _ => $"Найдено: {matches.Count}"
+        };
+        status.Text = indexStatus.Scanning ? $"{summary} · Индекс обновляется…" : summary;
+    }
+
+    private void ReplaceRows(List<SearchResult> matches)
+    {
+        var selected = results.SelectedItems.Count == 0 ? null : (results.SelectedItems[0].Tag as SearchResult)?.FullPath;
         results.BeginUpdate();
         try
         {
+            results.Items.Clear();
             var rows = matches.Select(match => new ListViewItem(new[]
             {
-                match.Name, match.FullPath, match.Modified?.ToString("dd.MM.yyyy HH:mm", Russian) ?? "—"
+                match.Name, match.FullPath, match.Modified.ToString("dd.MM.yyyy HH:mm", Russian)
             }) { Tag = match, ToolTipText = match.FullPath });
             results.Items.AddRange(rows.ToArray());
             if (results.Items.Count > 0)
-                results.Items[0].Selected = true;
+            {
+                var selectedIndex = matches.FindIndex(match => string.Equals(match.FullPath, selected, StringComparison.OrdinalIgnoreCase));
+                var item = results.Items[Math.Max(0, selectedIndex)];
+                item.Selected = true;
+                item.EnsureVisible();
+            }
         }
         finally
         {
             results.EndUpdate();
         }
-
-        status.Text = query is null ? "Введите имя файла или запрос с датой." : matches.Count switch
-        {
-            0 => "Файлы не найдены.",
-            EverythingIndex.Limit => $"Показаны первые {EverythingIndex.Limit} совпадений.",
-            _ => $"Найдено: {matches.Count}"
-        };
     }
 
     private void ResizeColumns()
